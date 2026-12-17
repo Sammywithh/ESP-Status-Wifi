@@ -11,8 +11,8 @@
 #include <WiFiNINA.h> // Offizielle Bibliothek fuer das integrierte NINA-W102-Funkmodul
 
 // Konfiguration (an das eigene 2,4-GHz-WLAN anpassen)
-const char WIFI_SSID[] = "Kerberos RD Monitoring";    // Netzwerkname (nur 2,4 GHz moeglich)
-const char WIFI_PASS[] = 'YxCvBnM1"3$5&7(9='; // WPA/WPA2-Passwort des Netzwerks
+const char WIFI_SSID[] = "DEINE_WLAN_SSID";    // Netzwerkname (nur 2,4 GHz moeglich)
+const char WIFI_PASS[] = "DEIN_WLAN_PASSWORT"; // WPA/WPA2-Passwort des Netzwerks
 const uint8_t LED_PIN  = 2;                    // Digitalpin D2 fuer die externe Status-LED
 
 void setup() {
