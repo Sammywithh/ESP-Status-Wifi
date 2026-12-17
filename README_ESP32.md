@@ -322,3 +322,54 @@ void loop() {
 - Taucht unter `/dev/ttyUSB*` bzw. `COMx` kein Port auf, obwohl die rote/blaue `PWR`-LED leuchtet, fehlt dem USB-C-Kabel oft die Datenleitung (reines Ladekabel) oder unter Linux fehlt dem Benutzer die Berechtigung für die Gruppe `dialout`.
 - Bricht das Flashen mit `Failed to connect to ESP32` ab, schließt ein gleichzeitig geöffneter Serieller Monitor oder ein fehlender Auto-Reset die Schnittstelle. Halte beim Start von `Connecting...` kurz die **BOOT**-Taste gedrückt (und tippe ggf. einmal **EN** an).
 - Leuchtet beim Testen zwar die Onboard-LED `D2`, die externe blaue LED auf dem Steckbrett bleibt jedoch dunkel, prüfe zuerst die **Polarität** (Anode an `R1`, Kathode an `GND`), den Widerstandswert (**100 Ω** statt z. B. 1 kΩ oder 10 kΩ) und den festen Sitz in der richtigen Pinreihe (`D2`, nicht `D15` oder `D4`).
+
+---
+
+## 5. Erweiterung (Branch `feat/esp32-pwm-dimming`): Helligkeits-Pulsieren (PWM) & DAC-Pins
+
+Auf diesem separaten Branch (`feat/esp32-pwm-dimming`) bleiben die Abschnitte 1 bis 4 unverändert nutzbar, während der Sketch [WiFiStatusLED_ESP32.ino](WiFiStatusLED_ESP32/WiFiStatusLED_ESP32.ino) so erweitert wurde, dass die blaue Status-LED bei aktiver WLAN-Verbindung nicht nur statisch leuchtet, sondern über einen variablen Ausgangspin **weich hell und dunkel pulsiert** („Breathing“-Effekt).
+
+### Pins mit variabler Spannung bzw. Helligkeit am ESP32 DevKit V1 (`ESP32-D0WD-V3`)
+
+Beim ESP32 gibt es zwei unterschiedliche Mechanismen für variable Ausgangssignale:
+
+1. **Echte Analog-DAC-Pins (`0 V` bis `3,3 V`, 8-Bit über `dacWrite()`):**
+   - **`D25` (`GPIO 25`)** – DAC-Kanal 1 (obere Stiftleiste, 8. Pin von links)
+   - **`D26` (`GPIO 26`)** – DAC-Kanal 2 (obere Stiftleiste, 7. Pin von links)
+   - *Elektrotechnik-Hinweis:* Der interne ESP32-DAC gibt zwar echte Gleichspannung zwischen `0 V` und `3,3 V` aus, ist aber ungepuffert (nicht für direkte LED-Lasten gedacht). Zudem beginnt eine blaue LED ($U_F \approx 2{,}8\,\text{V}$ bis $3{,}2\,\text{V}$) erst oberhalb von rund `2,6 V` (DAC-Wert `> 200`) zu leuchten, sodass der sichtbare Dimmbereich per `dacWrite()` sehr schmal wäre.
+
+2. **Hardware-PWM-Pins (`LEDC`, `0 %` bis `100 %` Tastverhältnis):**
+   - Für stufenloses LED-Dimmen schaltet das **LEDC-Hardware-PWM-Modul** den Pin mit `5 kHz` zwischen `0 V` und `3,3 V`, sodass auch blaue LEDs den gesamten Bereich von `0 %` (aus) bis `100 %` (volle Helligkeit) gleichmäßig durchlaufen.
+   - **Geeignete freie PWM-Pins auf diesem Board:** **`D25`**, **`D26`**, `D27`, `D32`, `D33`, `D13`, `D14`, `D16`, `D17`, `D18`, `D19`, `D21`, `D22`, `D23`, `D4` sowie `D2` (inkl. Onboard-LED).
+   - **Ungeeignet für PWM-Ausgabe:** `D34`, `D35`, `VN` (`GPIO 39`) und `VP` (`GPIO 36`) sind reine Eingänge (*Input-only* ohne Ausgangstreiber); `RX0` (`GPIO 3`) und `TX0` (`GPIO 1`) werden für den Seriellen Monitor benötigt; `D12` (`GPIO 12`) ist ein kritischer Boot-Strapping-Pin.
+   - Da **`D25` (`GPIO 25`)** sowohl DAC- als auch Hardware-PWM-fähig ist, wird die LED auf diesem Branch an `D25` angeschlossen und mit Hardware-PWM betrieben.
+
+### Geänderte Pinbelegung auf diesem Branch
+
+| ESP32 DevKit V1 | Verbunden mit | Hinweis |
+| :--- | :--- | :--- |
+| `D25` (`GPIO 25`) | Vorwiderstand `R1` (100 Ω) -> LED-Anode (`+`) | DAC1-Pin, per Hardware-PWM (`5 kHz`, 8-Bit) angesteuert |
+| `GND` | LED-Kathode (`-`) | Gemeinsames Massepotenzial |
+
+Zum Umrüsten gegenüber Abschnitt 2 muss lediglich das rote Signalkabel von `D2` auf **`D25`** auf der oberen Stiftleiste umgesteckt werden (`100-Ω`-Vorwiderstand, blaue LED und `GND` bleiben gleich). Auf der oberen Stiftleiste (USB-C-Buchse links) liegen die Pins von links nach rechts in der Reihenfolge: `VIN`, `GND`, `D13`, `D12`, `D14`, `D27`, `D26`, **`D25`**, `D33`, `D32`, `D35`, `D34`, `VN`, `VP`, `EN`.
+
+### Funktionsweise & anpassbare Parameter im Sketch
+
+Der Sketch nutzt die aktuelle **ESP32-Core-3.x-LEDC-API** (`ledcAttach(LED_PIN, PWM_FREQ_HZ, PWM_RESOLUTION_BITS)` und `ledcWrite(LED_PIN, duty)`). Solange `WiFi.status() == WL_CONNECTED` gilt, berechnet `updateLedBreathing()` alle `15 ms` über eine Kosinus-Welle mit quadratischer Gammakorrektur den aktuellen PWM-Wert (`0..255`). Bei Verbindungsabbruch geht die LED sofort auf `0` (aus); die RAM-only-Serial-Abfrage (`115200 Baud`, `neu`-Befehl, automatischer Reconnect) bleibt identisch erhalten.
+
+```cpp
+const uint8_t LED_PIN = 25;                    // GPIO 25 / D25 (DAC1-Pin, betrieben per Hardware-PWM)
+const uint32_t PWM_FREQ_HZ = 5000;             // 5 kHz Hardware-PWM (flimmerfrei)
+const uint8_t PWM_RESOLUTION_BITS = 8;         // 8-Bit-Aufloesung (0..255)
+const uint32_t PWM_MAX_DUTY = (1u << PWM_RESOLUTION_BITS) - 1u;
+const unsigned long FADE_PERIOD_MS = 2400;     // Dauer eines vollstaendigen Hell-Dunkel-Zyklus
+const unsigned long FADE_STEP_DELAY_MS = 15;   // Schrittweite (~66 Hz Update-Rate)
+
+void updateLedBreathing(unsigned long now) {
+  float phase = static_cast<float>(now % FADE_PERIOD_MS) / static_cast<float>(FADE_PERIOD_MS);
+  float wave = 0.5f * (1.0f - cosf(TWO_PI_F * phase));
+  uint32_t duty = static_cast<uint32_t>(wave * wave * static_cast<float>(PWM_MAX_DUTY) + 0.5f);
+  ledcWrite(LED_PIN, duty);
+}
+```
+

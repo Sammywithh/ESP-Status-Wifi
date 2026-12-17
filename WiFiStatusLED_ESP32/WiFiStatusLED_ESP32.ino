@@ -2,18 +2,26 @@
  * Projekt:   WLAN-Status-LED fuer ESP32 DevKit V1 (30-Pin, USB-C)
  * Funktion:  Fragt WLAN-SSID und Passwort ueber den Seriellen Monitor (115200 Baud)
  *            ab (nur im RAM, keine Speicherung im Flash), verbindet sich mit einem
- *            2,4-GHz-WLAN, schaltet bei aktiver Verbindung die LED an D2 (GPIO 2)
- *            ein und bei Verbindungsabbruch wieder aus.
+ *            2,4-GHz-WLAN und pulsiert bei aktiver Verbindung die LED an D25 (GPIO 25)
+ *            per Hardware-PWM (LEDC) weich hell und dunkel (bei Abbruch wieder AUS).
  * Hardware:  ESP32 DevKit V1 (ESP32-D0WD-V3, 3,3-V-Logik, CH340 USB-UART)
  * Pinbelegung:
- *   D2 (GPIO 2) -> Vorwiderstand (100 Ohm) -> blaue LED Anode (+)
- *   GND         -> blaue LED Kathode (-)
+ *   D25 (GPIO 25) -> Vorwiderstand (100 Ohm) -> blaue LED Anode (+)
+ *   GND           -> blaue LED Kathode (-)
  */
 
 #include <WiFi.h> // Offizielle WiFi-Bibliothek des ESP32 Arduino Core
+#include <math.h> // Fuer cosf() zur weichen Helligkeitskurve
 
-const uint8_t LED_PIN = 2;                    // GPIO 2 / D2 (externe LED + Onboard-LED D2 parallel)
-const unsigned long SERIAL_BAUD = 115200;     // Standard-Baudrate fuer den ESP32
+const uint8_t LED_PIN = 25;                    // GPIO 25 / D25 (DAC1-Pin, betrieben per Hardware-PWM)
+const uint32_t PWM_FREQ_HZ = 5000;             // 5 kHz Hardware-PWM (flimmerfrei)
+const uint8_t PWM_RESOLUTION_BITS = 8;         // 8-Bit-Aufloesung (0..255)
+const uint32_t PWM_MAX_DUTY = (1u << PWM_RESOLUTION_BITS) - 1u;
+const unsigned long FADE_PERIOD_MS = 2400;     // Dauer eines vollstaendigen Hell-Dunkel-Zyklus
+const unsigned long FADE_STEP_DELAY_MS = 15;   // Schrittweite (~66 Hz Update-Rate)
+const float TWO_PI_F = 6.2831853f;
+
+const unsigned long SERIAL_BAUD = 115200;      // Standard-Baudrate fuer den ESP32
 const unsigned long CONNECT_TIMEOUT_MS = 15000;
 const unsigned long CHECK_INTERVAL_MS = 2000;
 const size_t MAX_CRED_LEN = 64;
@@ -22,6 +30,17 @@ const size_t MAX_CRED_LEN = 64;
 String wifiSsid;
 String wifiPass;
 unsigned long lastCheckMs = 0;
+
+void setLedOff() {
+  ledcWrite(LED_PIN, 0);
+}
+
+void updateLedBreathing(unsigned long now) {
+  float phase = static_cast<float>(now % FADE_PERIOD_MS) / static_cast<float>(FADE_PERIOD_MS);
+  float wave = 0.5f * (1.0f - cosf(TWO_PI_F * phase));
+  uint32_t duty = static_cast<uint32_t>(wave * wave * static_cast<float>(PWM_MAX_DUTY) + 0.5f);
+  ledcWrite(LED_PIN, duty);
+}
 
 void drainSerialInput() {
   delay(20);
@@ -101,7 +120,7 @@ void promptCredentials() {
 }
 
 bool connectWithCurrentCredentials() {
-  digitalWrite(LED_PIN, LOW); // LED waehrend des Verbindungsaufbaus sicher aus
+  setLedOff(); // LED waehrend des Verbindungsaufbaus sicher aus
   WiFi.disconnect(false, false);
   delay(100);
 
@@ -123,8 +142,8 @@ void requestAndConnectInitial() {
     Serial.println(F("\" (2,4 GHz)..."));
 
     if (connectWithCurrentCredentials()) {
-      digitalWrite(LED_PIN, HIGH);
-      Serial.println(F("WLAN verbunden! Status-LED D2 (GPIO 2) ist EIN."));
+      updateLedBreathing(millis());
+      Serial.println(F("WLAN verbunden! Status-LED an D25 (GPIO 25) pulsiert per PWM."));
       Serial.print(F("IP-Adresse: "));
       Serial.println(WiFi.localIP());
       Serial.print(F("Signalstaerke (RSSI): "));
@@ -135,7 +154,7 @@ void requestAndConnectInitial() {
       return;
     }
 
-    digitalWrite(LED_PIN, LOW);
+    setLedOff();
     Serial.print(F("Verbindung fehlgeschlagen (Status: "));
     Serial.print(WiFi.status());
     Serial.println(F("). Bitte SSID/Passwort und 2,4-GHz-Netz pruefen."));
@@ -143,8 +162,8 @@ void requestAndConnectInitial() {
 }
 
 void setup() {
-  pinMode(LED_PIN, OUTPUT);   // Konfiguriert GPIO 2 (D2) als 3,3-V-Ausgang
-  digitalWrite(LED_PIN, LOW); // Definiert den Startzustand eindeutig auf AUS
+  ledcAttach(LED_PIN, PWM_FREQ_HZ, PWM_RESOLUTION_BITS); // Hardware-PWM (LEDC) an D25 (GPIO 25)
+  setLedOff();                                           // Definiert den Startzustand eindeutig auf AUS
 
   Serial.begin(SERIAL_BAUD);
   delay(400);
@@ -155,7 +174,7 @@ void setup() {
   WiFi.disconnect(false, true);
 
   Serial.println();
-  Serial.println(F("=== ESP32 DevKit V1: WLAN-Status-LED ==="));
+  Serial.println(F("=== ESP32 DevKit V1: WLAN-Status-LED (PWM an D25) ==="));
   Serial.println(F("Zugangsdaten werden nicht gespeichert (nur RAM)."));
 
   requestAndConnectInitial();
@@ -169,7 +188,7 @@ void loop() {
       Serial.println(F("Verwerfe aktuelle Zugangsdaten im RAM..."));
       wifiSsid = "";
       wifiPass = "";
-      digitalWrite(LED_PIN, LOW);
+      setLedOff();
       WiFi.disconnect(false, true);
       requestAndConnectInitial();
       return;
@@ -177,22 +196,21 @@ void loop() {
   }
 
   unsigned long now = millis();
-  if (now - lastCheckMs >= CHECK_INTERVAL_MS) {
-    lastCheckMs = now;
-
-    if (WiFi.status() != WL_CONNECTED) {
-      digitalWrite(LED_PIN, LOW);
+  if (WiFi.status() == WL_CONNECTED) {
+    updateLedBreathing(now);
+  } else {
+    setLedOff();
+    if (now - lastCheckMs >= CHECK_INTERVAL_MS) {
+      lastCheckMs = now;
       Serial.println(F("WLAN getrennt -> LED AUS. Versuche automatischen Reconnect..."));
       if (connectWithCurrentCredentials()) {
-        digitalWrite(LED_PIN, HIGH);
+        updateLedBreathing(millis());
         Serial.print(F("WLAN wieder verbunden (IP: "));
         Serial.print(WiFi.localIP());
-        Serial.println(F(") -> LED EIN."));
+        Serial.println(F(") -> LED pulsiert."));
       }
-    } else {
-      digitalWrite(LED_PIN, HIGH);
     }
   }
 
-  delay(50);
+  delay(FADE_STEP_DELAY_MS);
 }
