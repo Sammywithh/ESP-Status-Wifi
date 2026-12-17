@@ -346,30 +346,73 @@ Beim ESP32 gibt es zwei unterschiedliche Mechanismen für variable Ausgangssigna
 
 ### Geänderte Pinbelegung auf diesem Branch
 
+![Breadboard-Verdrahtungsplan für ESP32 DevKit V1 mit PWM-LED an D25](images/breadboard-aufbau-esp32-d25.png)
+
 | ESP32 DevKit V1 | Verbunden mit | Hinweis |
 | :--- | :--- | :--- |
 | `D25` (`GPIO 25`) | Vorwiderstand `R1` (100 Ω) -> LED-Anode (`+`) | DAC1-Pin, per Hardware-PWM (`5 kHz`, 8-Bit) angesteuert |
 | `GND` | LED-Kathode (`-`) | Gemeinsames Massepotenzial |
 
-Zum Umrüsten gegenüber Abschnitt 2 muss lediglich das rote Signalkabel von `D2` auf **`D25`** auf der oberen Stiftleiste umgesteckt werden (`100-Ω`-Vorwiderstand, blaue LED und `GND` bleiben gleich). Auf der oberen Stiftleiste (USB-C-Buchse links) liegen die Pins von links nach rechts in der Reihenfolge: `VIN`, `GND`, `D13`, `D12`, `D14`, `D27`, `D26`, **`D25`**, `D33`, `D32`, `D35`, `D34`, `VN`, `VP`, `EN`.
+Zum Umrüsten gegenüber Abschnitt 2 muss lediglich das rote Signalkabel von `D2` auf **`D25`** auf der oberen Stiftleiste umgesteckt werden (`100-Ω`-Vorwiderstand, blaue LED und `GND` bleiben gleich). Auf einem Standard-Steckbrett (10 innere Reihen `a–e` und `f–j`) deckt das breite 30-Pin-ESP32-DevKit-V1 **9 von 10 Reihen** ab: Steckt das Board in den Reihen `a` bis `i`, bleibt oben genau noch Reihe `j` frei (ideal für `D25` und `GND`); steckt es in `b` bis `j`, bleibt unten genau Reihe `a` frei (wie in Abschnitt 2 für `D2` und `GND`). Auf der oberen Stiftleiste (USB-C-Buchse links) liegen die Pins von links nach rechts in der Reihenfolge: `VIN`, `GND`, `D13`, `D12`, `D14`, `D27`, `D26`, **`D25`**, `D33`, `D32`, `D35`, `D34`, `VN`, `VP`, `EN`.
 
 ### Funktionsweise & anpassbare Parameter im Sketch
 
-Der Sketch nutzt die aktuelle **ESP32-Core-3.x-LEDC-API** (`ledcAttach(LED_PIN, PWM_FREQ_HZ, PWM_RESOLUTION_BITS)` und `ledcWrite(LED_PIN, duty)`). Solange `WiFi.status() == WL_CONNECTED` gilt, berechnet `updateLedBreathing()` alle `15 ms` über eine Kosinus-Welle mit quadratischer Gammakorrektur den aktuellen PWM-Wert (`0..255`). Bei Verbindungsabbruch geht die LED sofort auf `0` (aus); die RAM-only-Serial-Abfrage (`115200 Baud`, `neu`-Befehl, automatischer Reconnect) bleibt identisch erhalten.
+Der Sketch nutzt die aktuelle **ESP32-Core-3.x-LEDC-API** (`ledcAttach(LED_PIN, PWM_FREQ_HZ, PWM_RESOLUTION_BITS)` und `ledcWrite(LED_PIN, duty)`). Solange `WiFi.status() == WL_CONNECTED` gilt, berechnet `updateLedOutput()` alle `15 ms` über eine Kosinus-Welle mit quadratischer Gammakorrektur den aktuellen PWM-Wert (begrenzt durch die eingestellte Maximalhelligkeit). Bei Verbindungsabbruch geht die LED sofort auf `0` (aus); die RAM-only-Serial-Abfrage (`115200 Baud`, `neu`-Befehl, automatischer Reconnect) bleibt identisch erhalten.
 
 ```cpp
 const uint8_t LED_PIN = 25;                    // GPIO 25 / D25 (DAC1-Pin, betrieben per Hardware-PWM)
 const uint32_t PWM_FREQ_HZ = 5000;             // 5 kHz Hardware-PWM (flimmerfrei)
 const uint8_t PWM_RESOLUTION_BITS = 8;         // 8-Bit-Aufloesung (0..255)
 const uint32_t PWM_MAX_DUTY = (1u << PWM_RESOLUTION_BITS) - 1u;
-const unsigned long FADE_PERIOD_MS = 2400;     // Dauer eines vollstaendigen Hell-Dunkel-Zyklus
 const unsigned long FADE_STEP_DELAY_MS = 15;   // Schrittweite (~66 Hz Update-Rate)
 
-void updateLedBreathing(unsigned long now) {
-  float phase = static_cast<float>(now % FADE_PERIOD_MS) / static_cast<float>(FADE_PERIOD_MS);
-  float wave = 0.5f * (1.0f - cosf(TWO_PI_F * phase));
-  uint32_t duty = static_cast<uint32_t>(wave * wave * static_cast<float>(PWM_MAX_DUTY) + 0.5f);
+void updateLedOutput(unsigned long now) {
+  uint32_t maxDuty = calcMaxDuty();
+  uint32_t duty = 0;
+
+  if (ledMode == LedMode::Solid) {
+    duty = maxDuty;
+  } else if (ledMode == LedMode::Pulse) {
+    float phase = static_cast<float>(now % fadePeriodMs) / static_cast<float>(fadePeriodMs);
+    float wave = 0.5f * (1.0f - cosf(TWO_PI_F * phase));
+    duty = static_cast<uint32_t>(wave * wave * static_cast<float>(maxDuty) + 0.5f);
+  }
+
   ledcWrite(LED_PIN, duty);
+  currentDuty = duty;
 }
 ```
+
+---
+
+## 6. Web-UI-Dashboard (Helligkeit, Geschwindigkeit, Modus & WLAN-Telemetrie)
+
+Auf Branch `feat/esp32-pwm-dimming` stellt der ESP32 nach erfolgreicher WLAN-Anmeldung zusätzlich ein kompaktes, vollständig offline auf dem Chip liegendes **Web-UI-Dashboard** ([web_ui.h](WiFiStatusLED_ESP32/web_ui.h)) auf Port `80` bereit. Damit lassen sich maximale Helligkeit, Pulsier-Geschwindigkeit und Modus direkt vom Desktop-Browser aus live steuern.
+
+### Aufruf im Browser
+
+1. Öffne nach dem Verbindungsaufbau die im Seriellen Monitor ausgegebene Adresse:
+   - `http://<ESP32-IP>/` (z. B. `http://192.168.178.42/`)
+   - oder per mDNS: `http://esp32-led.local/`
+2. Wie die WLAN-Zugangsdaten bleiben auch die Dashboard-Einstellungen **ausschließlich im RAM**. Nach einem Reset startet das Board augenschonend mit **`40 %` Maximalhelligkeit**, **`2,40 s` Zyklusdauer** und dem Modus **`Pulsieren`**.
+
+### Funktionen des Dashboards
+
+- **LED-Steuerung:**
+  - **Modus:** Umschalten zwischen `Pulsieren`, `Dauerlicht` und `Aus`.
+  - **Maximale Helligkeit (`5 %` bis `100 %`):** Begrenzt den oberen PWM-Wert (`maxDuty`), sodass die blaue LED auch im dunklen Raum nicht blendet.
+  - **Pulsier-Geschwindigkeit (`5,0 s` langsam bis `0,4 s` schnell):** Passt die Zyklusdauer des Auf- und Abblendens live an.
+  - **Live-Vorschau:** Zeigt den aktuellen PWM-Pegel (`%` und `0–255`) sowie eine animierte LED-Vorschau.
+- **WLAN-Eigenschaften & Durchsatz:**
+  - Live-Anzeige von **SSID**, **Signalstärke (RSSI in dBm + Qualität in %)**, **WLAN-Standard & Kanal/Bandbreite** (`802.11 b/g/n`, `20/40 MHz`), **IP-Adresse & Gateway**, **ESP32-MAC & AP-BSSID**, **Live-Latenz (RTT in ms)**, **Laufzeit** und **freiem Heap (KB)**.
+  - **Durchsatz-Test (`128 KB`):** Misst per Knopfdruck die reale Übertragungsrate vom ESP32 zum Desktop-Browser (`Mbit/s` und `KB/s`).
+
+### HTTP-Endpunkte
+
+| Methode & Pfad | Beschreibung |
+| :--- | :--- |
+| `GET /` | Liefert das HTML/CSS/JS-Dashboard aus dem ESP32-Flash (`PROGMEM`). |
+| `GET /api/status` | Liefert aktuellen LED-Status und WLAN-Telemetrie als JSON. |
+| `POST /api/config` | Übernimmt `maxBrightness` (`5..100`), `fadePeriodMs` (`400..5000`) und `mode` (`pulse`/`solid`/`off`) live in den RAM. |
+| `GET /api/speedtest` | Streamt `128 KB` (`131072` Bytes) zur Messung des realen WLAN-Datendurchsatzes. |
 
